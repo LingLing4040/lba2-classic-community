@@ -58,6 +58,13 @@ extern S32 LastInputWasKeyboard;
 /* Maximum simultaneous touch points we track. */
 #define MAX_FINGERS 8
 
+/* Virtual joystick: lower-left thumb zone, in normalised game coordinates. */
+#define JOYSTICK_CX       0.12f
+#define JOYSTICK_CY       0.78f
+#define JOYSTICK_RADIUS   0.145f
+#define JOYSTICK_DEADZONE 0.22f
+#define JOYSTICK_FINGER   (-2)
+
 enum TouchButtonId {
     BTN_ESC,
     BTN_HIDE,
@@ -93,11 +100,11 @@ static const TouchButton kButtons[NUM_TOUCH_BUTTONS] = {
     /* Top-right: Menu (F10) + Camera toggle */
     {BTN_MENU, "MEN", 0.85f, 0.045f, 0.055f, 0.038f, K_F10},
     {BTN_CAMERA, "CAM", 0.96f, 0.045f, 0.045f, 0.038f, K_BACKSPACE},
-    /* Bottom-left: D-pad (thumb zone) */
-    {BTN_DPAD_UP, "U", 0.10f, 0.65f, 0.055f, 0.048f, K_UP},
-    {BTN_DPAD_DOWN, "D", 0.10f, 0.85f, 0.055f, 0.048f, K_DOWN},
-    {BTN_DPAD_LEFT, "L", 0.04f, 0.75f, 0.040f, 0.048f, K_LEFT},
-    {BTN_DPAD_RIGHT, "R", 0.16f, 0.75f, 0.040f, 0.048f, K_RIGHT},
+    /* Bottom-left directions are driven by the virtual joystick below. */
+    {BTN_DPAD_UP, "", 0.10f, 0.65f, 0.055f, 0.048f, K_UP},
+    {BTN_DPAD_DOWN, "", 0.10f, 0.85f, 0.055f, 0.048f, K_DOWN},
+    {BTN_DPAD_LEFT, "", 0.04f, 0.75f, 0.040f, 0.048f, K_LEFT},
+    {BTN_DPAD_RIGHT, "", 0.16f, 0.75f, 0.040f, 0.048f, K_RIGHT},
     /* Bottom-right corner: action cluster */
     {BTN_CTRL, "MD", 0.68f, 0.84f, 0.055f, 0.045f, K_CTRL},
     {BTN_SPACE, "ACT", 0.81f, 0.84f, 0.065f, 0.050f, K_SPACE},
@@ -179,7 +186,12 @@ static struct {
     S32 touchId;     /* SDL finger ID */
     S32 active;      /* 1 = slot in use */
     S32 actuate;     /* 0 = this finger only woke the overlay, it presses nothing */
+    S32 joystick;    /* this finger owns the virtual joystick */
 } s_fingers[MAX_FINGERS];
+
+static S32 s_joystickActive = 0;
+static float s_joystickX = JOYSTICK_CX;
+static float s_joystickY = JOYSTICK_CY;
 
 /* ---------------------------------------------------------------------------
  * Internal helpers
@@ -295,12 +307,64 @@ static void MapToGameCoords(float *nx, float *ny) {
 
 static S32 HitTest(float nx, float ny) {
     for (S32 i = 0; i < NUM_TOUCH_BUTTONS; i++) {
+        if (i >= BTN_DPAD_UP && i <= BTN_DPAD_RIGHT)
+            continue;
         float dx = (nx - kButtons[i].cx) / kButtons[i].rx;
         float dy = (ny - kButtons[i].cy) / kButtons[i].ry;
         if (dx * dx + dy * dy <= 1.0f)
             return i;
     }
     return -1;
+}
+
+static void SetButtonState(S32 idx, S32 pressed);
+
+static S32 HitJoystick(float nx, float ny) {
+    float dx = nx - JOYSTICK_CX;
+    float dy = ny - JOYSTICK_CY;
+    return (dx * dx + dy * dy <= JOYSTICK_RADIUS * JOYSTICK_RADIUS);
+}
+
+static void UpdateJoystick(float nx, float ny) {
+    float dx = nx - JOYSTICK_CX;
+    float dy = ny - JOYSTICK_CY;
+    float distance = sqrtf(dx * dx + dy * dy);
+    float maxDistance = JOYSTICK_RADIUS * 0.78f;
+
+    if (distance > maxDistance && distance > 0.0f) {
+        dx = dx * maxDistance / distance;
+        dy = dy * maxDistance / distance;
+        distance = maxDistance;
+    }
+
+    s_joystickX = JOYSTICK_CX + dx;
+    s_joystickY = JOYSTICK_CY + dy;
+
+    S32 left = 0, right = 0, up = 0, down = 0;
+    if (distance > JOYSTICK_RADIUS * JOYSTICK_DEADZONE) {
+        /* A small diagonal tolerance makes eight-way movement comfortable. */
+        const float ax = fabsf(dx);
+        const float ay = fabsf(dy);
+        if (ax > ay * 0.42f)
+            right = dx > 0.0f, left = dx < 0.0f;
+        if (ay > ax * 0.42f)
+            down = dy > 0.0f, up = dy < 0.0f;
+    }
+
+    SetButtonState(BTN_DPAD_UP, up);
+    SetButtonState(BTN_DPAD_DOWN, down);
+    SetButtonState(BTN_DPAD_LEFT, left);
+    SetButtonState(BTN_DPAD_RIGHT, right);
+}
+
+static void ReleaseJoystick(void) {
+    s_joystickActive = 0;
+    s_joystickX = JOYSTICK_CX;
+    s_joystickY = JOYSTICK_CY;
+    SetButtonState(BTN_DPAD_UP, 0);
+    SetButtonState(BTN_DPAD_DOWN, 0);
+    SetButtonState(BTN_DPAD_LEFT, 0);
+    SetButtonState(BTN_DPAD_RIGHT, 0);
 }
 
 static void SetButtonState(S32 idx, S32 pressed) {
@@ -395,6 +459,7 @@ void TouchOverlay_Init(void) {
     memset(s_pressed, 0, sizeof(s_pressed));
     memset(s_virtual_keys, 0, sizeof(s_virtual_keys));
     memset(s_fingers, 0, sizeof(s_fingers));
+    ReleaseJoystick();
 }
 
 /* Let go of every key this overlay is holding. Called when it stops accepting
@@ -406,6 +471,7 @@ static void ReleaseAllButtons(void) {
             SetButtonState(i, 0);
     }
     memset(s_fingers, 0, sizeof(s_fingers));
+    ReleaseJoystick();
 }
 
 void TouchOverlay_Shutdown(void) {
@@ -450,7 +516,8 @@ S32 TouchOverlay_HandleEvent(const PlatformEvent *event) {
         float nx = ev->tfinger.x;
         float ny = ev->tfinger.y;
         MapToGameCoords(&nx, &ny);
-        S32 idx = HitTest(nx, ny);
+        S32 onJoystick = HitJoystick(nx, ny);
+        S32 idx = onJoystick ? JOYSTICK_FINGER : HitTest(nx, ny);
 
         /* Any finger anywhere brings the controls back: touch is the only
            "show" this needs, which is why there is no pill. */
@@ -470,6 +537,14 @@ S32 TouchOverlay_HandleEvent(const PlatformEvent *event) {
         s_fingers[slot].touchId = (S32)ev->tfinger.fingerID;
         s_fingers[slot].buttonIndex = idx;
         s_fingers[slot].actuate = actuate;
+        s_fingers[slot].joystick = (idx == JOYSTICK_FINGER && actuate);
+
+        if (idx == JOYSTICK_FINGER && actuate) {
+            s_joystickActive = 1;
+            UpdateJoystick(nx, ny);
+            consumed = 1;
+            break;
+        }
 
         if (idx < 0)
             break; /* empty glass: the wake above was the whole effect */
@@ -496,10 +571,13 @@ S32 TouchOverlay_HandleEvent(const PlatformEvent *event) {
         if (slot < 0)
             break;
         S32 idx = s_fingers[slot].buttonIndex;
-        if (idx >= 0)
+        if (s_fingers[slot].joystick)
+            ReleaseJoystick();
+        else if (idx >= 0)
             SetButtonState(idx, 0);
         s_fingers[slot].active = 0;
         s_fingers[slot].actuate = 0;
+        s_fingers[slot].joystick = 0;
         /* The lift is what starts the idle clock: until it happens the finger
            is still down and the overlay is held at full. */
         s_lastTouchMs = g_platform.system.ticks_ms();
@@ -513,6 +591,11 @@ S32 TouchOverlay_HandleEvent(const PlatformEvent *event) {
         float nx = ev->tfinger.x;
         float ny = ev->tfinger.y;
         MapToGameCoords(&nx, &ny);
+        if (s_fingers[slot].joystick) {
+            UpdateJoystick(nx, ny);
+            consumed = 1;
+            break;
+        }
         S32 newIdx = HitTest(nx, ny);
         S32 oldIdx = s_fingers[slot].buttonIndex;
         if (newIdx != oldIdx) {
@@ -693,6 +776,28 @@ static void DrawLabelCentred(U32 *fb, S32 pitchPixels, S32 x0, S32 y0, S32 x1, S
     DrawStringARGB(fb, pitchPixels, tx, ty, label, 255, 255, 255, alpha, width, height);
 }
 
+static void DrawFilledCircle(U32 *fb, S32 pitchPixels, S32 cx, S32 cy,
+                             S32 radius, U8 r, U8 g, U8 b, U8 a,
+                             U32 width, U32 height) {
+    if (radius <= 0)
+        return;
+    S32 rsq = radius * radius;
+    S32 y0 = cy - radius, y1 = cy + radius;
+    S32 x0 = cx - radius, x1 = cx + radius;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= (S32)width) x1 = (S32)width - 1;
+    if (y1 >= (S32)height) y1 = (S32)height - 1;
+    for (S32 y = y0; y <= y1; ++y) {
+        S32 dy = y - cy;
+        for (S32 x = x0; x <= x1; ++x) {
+            S32 dx = x - cx;
+            if (dx * dx + dy * dy <= rsq)
+                BlendPixel(&fb[y * pitchPixels + x], r, g, b, a);
+        }
+    }
+}
+
 void TouchOverlay_Render(U32 *frameBuffer, U32 pitch, U32 width, U32 height,
                          const U8 *palette_rgb) {
     (void)palette_rgb;
@@ -711,7 +816,27 @@ void TouchOverlay_Render(U32 *frameBuffer, U32 pitch, U32 width, U32 height,
        when a newcomer is deciding which button to reach for. */
     const U8 scale = (level == OVL_FULL) ? 255 : 76;
 
+    /* Draw the virtual joystick in place of the four old directional pills. */
+    const S32 joyCx = (S32)(JOYSTICK_CX * (float)width);
+    const S32 joyCy = (S32)(JOYSTICK_CY * (float)height);
+    const S32 joyRadius = (S32)(JOYSTICK_RADIUS * (float)width);
+    const S32 knobCx = (S32)(s_joystickX * (float)width);
+    const S32 knobCy = (S32)(s_joystickY * (float)height);
+    DrawFilledCircle(frameBuffer, pitchPixels, joyCx, joyCy, joyRadius,
+                     65, 75, 90, ScaleAlpha(105, scale), width, height);
+    DrawFilledCircle(frameBuffer, pitchPixels, joyCx, joyCy, joyRadius,
+                     220, 230, 245, ScaleAlpha(45, scale), width, height);
+    DrawFilledCircle(frameBuffer, pitchPixels, knobCx, knobCy,
+                     (S32)(joyRadius * 0.38f),
+                     s_joystickActive ? 210 : 150,
+                     s_joystickActive ? 220 : 160,
+                     s_joystickActive ? 240 : 175,
+                     ScaleAlpha(s_joystickActive ? 190 : 125, scale),
+                     width, height);
+
     for (S32 i = 0; i < NUM_TOUCH_BUTTONS; i++) {
+        if (i >= BTN_DPAD_UP && i <= BTN_DPAD_RIGHT)
+            continue;
         const TouchButton *btn = &kButtons[i];
         S32 x0, y0, x1, y1;
         if (!ButtonRect(btn, 1.0f, width, height, &x0, &y0, &x1, &y1))
